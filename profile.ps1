@@ -129,7 +129,51 @@ function GS-TestDirectoryLink {
     }
 
     $item = Get-Item -LiteralPath $Path -Force
-    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    return ($item.PSIsContainer -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0))
+}
+
+function GS-InstallWslSkillDirectory {
+    param(
+        [string]$Distribution,
+        [string]$SourcePath,
+        [string]$DestinationFolder,
+        [string]$Mode
+    )
+
+    $wsl = Get-Command -Name wsl.exe -CommandType Application -TotalCount 1 -ErrorAction Stop
+    $installScript = @'
+set -eu
+source=$(wslpath -au -- "$1")
+destination=$(wslpath -au -- "$2")
+
+if [ ! -d "$source" ]; then
+    printf 'Source directory is unavailable in WSL: %s\n' "$source" >&2
+    exit 1
+fi
+
+mkdir -p -- "$(dirname -- "$destination")"
+if [ "$3" = Copy ]; then
+    if [ -L "$destination" ]; then
+        rm -- "$destination"
+    fi
+    cp -HRT -- "$source" "$destination"
+else
+    if [ -e "$destination" ] && [ ! -L "$destination" ]; then
+        printf 'Destination already exists and is not a link: %s. Remove it manually or run getskill -c to copy/merge.\n' "$destination" >&2
+        exit 1
+    fi
+    ln -sfnT -- "$source" "$destination"
+fi
+'@
+
+    # The final comment absorbs the CRLF appended by Windows PowerShell.
+    $installScript = $installScript.Replace("`r`n", "`n") + "`n#"
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = $installScript | & $wsl --distribution $Distribution --cd / --exec /bin/sh -s -- $SourcePath $DestinationFolder $Mode 2>&1
+    if (-not $? -or $LASTEXITCODE -ne 0) {
+        throw "WSL installation failed in '$Distribution': $($output -join [Environment]::NewLine)"
+    }
 }
 
 function GS-InstallSkillDirectory {
@@ -145,29 +189,35 @@ function GS-InstallSkillDirectory {
         [string]$Mode
     )
 
+    $ErrorActionPreference = 'Stop'
+    $DestinationFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestinationFolder)
+    $resolvedSourcePath = (Resolve-Path -LiteralPath $SourcePath).ProviderPath
+
+    if ($DestinationFolder -match '^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(?:\\|$)') {
+        GS-InstallWslSkillDirectory -Distribution $Matches[1] -SourcePath $resolvedSourcePath -DestinationFolder $DestinationFolder -Mode $Mode
+        return
+    }
+
     $destParent = Split-Path -Path $DestinationFolder -Parent
     if (!(Test-Path -LiteralPath $destParent)) {
         New-Item -ItemType Directory -Path $destParent -Force | Out-Null
     }
 
-    if ($Mode -eq "Copy") {
-        if ((Test-Path -LiteralPath $DestinationFolder) -and (GS-TestDirectoryLink -Path $DestinationFolder)) {
-            Remove-Item -LiteralPath $DestinationFolder -Force
+    if (Test-Path -LiteralPath $DestinationFolder) {
+        if (GS-TestDirectoryLink -Path $DestinationFolder) {
+            # Remove the junction itself without recursing into the source.
+            [System.IO.Directory]::Delete($DestinationFolder)
         }
+        elseif ($Mode -eq "Link") {
+            throw "Destination already exists and is not a link: $DestinationFolder. Remove it manually or run getskill -c to copy/merge."
+        }
+    }
 
-        Copy-Item -LiteralPath $SourcePath -Destination $destParent -Recurse -Force
+    if ($Mode -eq "Copy") {
+        Copy-Item -LiteralPath $resolvedSourcePath -Destination $destParent -Recurse -Force
         return
     }
 
-    if (Test-Path -LiteralPath $DestinationFolder) {
-        if (!(GS-TestDirectoryLink -Path $DestinationFolder)) {
-            throw "Destination already exists and is not a link: $DestinationFolder. Remove it manually or run getskill -c to copy/merge."
-        }
-
-        Remove-Item -LiteralPath $DestinationFolder -Force
-    }
-
-    $resolvedSourcePath = (Resolve-Path -LiteralPath $SourcePath).ProviderPath
     New-Item -ItemType Junction -Path $DestinationFolder -Target $resolvedSourcePath | Out-Null
 }
 
@@ -208,11 +258,10 @@ function getskill {
             continue
         }
 
-        $sourcePath = Join-Path -Path $skillsDir -ChildPath $skillRelPath
-        $targetBasePath = Join-Path -Path $ExecutionContext.SessionState.Path.CurrentLocation -ChildPath $targetSubFolder
-        $destinationFolder = Join-Path -Path $targetBasePath -ChildPath $skillRelPath
-
         try {
+            $sourcePath = Join-Path -Path $skillsDir -ChildPath $skillRelPath -ErrorAction Stop
+            $targetBasePath = Join-Path -Path $ExecutionContext.SessionState.Path.CurrentLocation -ChildPath $targetSubFolder -ErrorAction Stop
+            $destinationFolder = Join-Path -Path $targetBasePath -ChildPath $skillRelPath -ErrorAction Stop
             GS-InstallSkillDirectory -SourcePath $sourcePath -DestinationFolder $destinationFolder -Mode $installMode
             if ($installMode -eq "Copy") {
                 Write-Host "[SUCCESS] Copied folder '$skillRelPath' into '$targetSubFolder'" -ForegroundColor Green
@@ -222,7 +271,7 @@ function getskill {
             }
         }
         catch {
-            Write-Host "[ERROR] Failed to install: $($_.Exception.Message)" -ForegroundColor Red
+            Write-Host "[ERROR] Failed to install '$skillRelPath': $($_.Exception.Message)" -ForegroundColor Red
         }
     }
 }
