@@ -24,4 +24,4 @@ Codex 官方支持 stdio/Streamable HTTP MCP、`enabled_tools` 和 `config.toml`
 
 ## 失败关闭
 
-不得通过 MCP 配置、工具参数或环境变量提供 endpoint、token、配置路径、DSN 或密码。adapter 只接受受管 runtime 的动态 state，并且只转发三项固定 operation。
+不得通过 MCP 配置、工具参数或环境变量提供 endpoint、token、配置路径、DSN 或密码。adapter 只接受受管 runtime 的动态 state，并且只转发六项固定 operation，SQL 只允许作为 query 和 explain 的输入。

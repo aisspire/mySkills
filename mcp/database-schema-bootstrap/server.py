@@ -25,6 +25,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Local PostgreSQL metadata gateway v2."
     )
     parser.add_argument("--self-check", action="store_true")
+    parser.add_argument("--check-dependencies", action="store_true")
     parser.add_argument("--runtime-root")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--instance-token")
@@ -97,6 +98,14 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING)
     args = parse_args(argv)
     if args.self_check:
+        if args.check_dependencies:
+            from service.sql_policy import validate_query
+            try:
+                import psycopg  # noqa: F401
+                validate_query("SELECT count(*) FROM pg_catalog.pg_class")
+            except (ImportError, GatewayError):
+                logger.error("Read-only runtime dependency check failed.")
+                return 1
         return 0
     if not all(
         (args.runtime_root, args.instance_token, args.process_identity, args.ready_state)

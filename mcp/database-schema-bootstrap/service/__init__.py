@@ -1,6 +1,4 @@
-"""Trusted PostgreSQL-only metadata gateway internals.
+"""PostgreSQL 只读网关，独立于面向 AI 的 stdio 适配器部署。
 
-This package is deployed separately from the AI-facing stdio adapter. It owns
-strict central configuration loading, request authorization, the password file,
-the PostgreSQL driver, and the three fixed catalog operations.
+集中处理连接凭据、项目授权、语法校验、只读事务、结构查询和分析。
 """

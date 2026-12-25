@@ -12,6 +12,10 @@ class MetadataServiceError(RuntimeError):
     """A safe, non-secret error from the local metadata gateway."""
 
 
+class RequestRejectedError(MetadataServiceError):
+    """A fixed client-side error, never a raw SQL or driver message."""
+
+
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _TOKEN_HEADER = "X-Database-Schema-Bootstrap-Token"
 
@@ -82,7 +86,21 @@ class MetadataServiceClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = response.read(_MAX_RESPONSE_BYTES + 1)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 400:
+                raise RequestRejectedError(
+                    "Request denied. Check arguments and submit a single allowed SELECT."
+                ) from None
+            if exc.code == 403:
+                raise RequestRejectedError("Current project connection is unavailable.") from None
+            if exc.code == 422:
+                raise RequestRejectedError(
+                    "Read-only operation failed. Check schema-qualified tables, permissions, "
+                    "statistics availability and resource limits."
+                ) from None
+            raise MetadataServiceError("Metadata service request failed.") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
             raise MetadataServiceError(
                 "Independent metadata service is unavailable or rejected the request."
             ) from None
@@ -122,7 +140,7 @@ class MetadataServiceClient:
     def metadata(self, payload: dict[str, Any]) -> Any:
         request = urllib.request.Request(
             f"{self.endpoint}/v2/metadata",
-            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             headers=self._headers(json_body=True),
             method="POST",
         )

@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from rpc_client import (
     MetadataServiceClient,
+    RequestRejectedError,
     MetadataServiceError,
     validate_loopback_endpoint,
 )
@@ -313,7 +314,7 @@ class ProjectMetadataRouter:
         operation: str,
         *,
         connection_id: str | None = None,
-        table: str | None = None,
+        **arguments: Any,
     ) -> Any:
         deadline = self._clock() + self._timeout
         try:
@@ -331,12 +332,11 @@ class ProjectMetadataRouter:
                 "connection_id": selected,
                 "operation": operation,
             }
-            if operation == "describe_table":
-                payload["table"] = table
+            payload.update(arguments)
             result = client.metadata(payload)
             self._remaining(deadline)
             return result
-        except ProjectRoutingError:
+        except (ProjectRoutingError, RequestRejectedError):
             raise
         except MetadataServiceError as exc:
             raise ProjectRoutingError(
@@ -358,4 +358,23 @@ class ProjectMetadataRouter:
     ) -> dict[str, object]:
         return self._call(
             "describe_table", connection_id=connection_id, table=table
+        )
+
+    def query(self, sql: str, connection_id: str | None = None, max_rows: int = 200):
+        return self._call("query", connection_id=connection_id, sql=sql, max_rows=max_rows)
+
+    def explain(
+        self, sql: str, analyze: bool = False, buffers: bool = False,
+        connection_id: str | None = None,
+    ):
+        return self._call(
+            "explain", connection_id=connection_id, sql=sql, analyze=analyze, buffers=buffers
+        )
+
+    def database_stats(
+        self, category: str, table: str | None = None, connection_id: str | None = None
+    ):
+        options = {} if table is None else {"table": table}
+        return self._call(
+            "database_stats", connection_id=connection_id, category=category, **options
         )

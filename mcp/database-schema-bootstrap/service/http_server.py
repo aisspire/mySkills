@@ -13,6 +13,7 @@ from .errors import (
     ConfigError,
     ConnectionUnavailableError,
     GatewayError,
+    MetadataError,
     PolicyError,
 )
 
@@ -99,7 +100,7 @@ class MetadataRequestHandler(BaseHTTPRequestHandler):
             return None
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             self._error(HTTPStatus.BAD_REQUEST, "Request must be valid UTF-8 JSON.")
             return None
 
@@ -155,6 +156,10 @@ class MetadataRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 "Metadata service configuration is unavailable.",
             )
+            return
+        except MetadataError:
+            logger.warning("Read-only database operation failed.")
+            self._error(HTTPStatus.UNPROCESSABLE_ENTITY, "Read-only operation failed.")
             return
         except GatewayError:
             logger.warning("Metadata operation failed.")

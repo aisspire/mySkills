@@ -718,7 +718,7 @@ function New-DsbManagedConfigBlock {
         '[mcp_servers.database-schema-bootstrap]'
         "command = $pythonToml"
         ('args = ["-B", ' + $adapterToml + ', "--timeout", "25"]')
-        'enabled_tools = ["list_databases", "list_tables", "describe_table"]'
+        'enabled_tools = ["list_databases", "list_tables", "describe_table", "query", "explain", "database_stats"]'
         'startup_timeout_sec = 15'
         'tool_timeout_sec = 30'
         ''

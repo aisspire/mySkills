@@ -38,16 +38,20 @@ WSL/Linux：
 ./tools/database-schema-bootstrap/install.sh --python /path/to/python3
 ```
 
-安装器在 staging runtime 中创建专用 venv，安装 `mcp` 与 `psycopg`，完成 self-check 后才停止旧 daemon 并替换 runtime。升级保留 `config/` 和日志；staging 失败时旧 v2 runtime 与 Codex 配置保持不变。
+安装器在 staging runtime 中创建专用 venv，安装 `mcp`、`psycopg` 与 `pglast`，完成 self-check 后才停止旧 daemon 并替换 runtime。升级保留 `config/` 和日志；staging 失败时旧 v2 runtime 与 Codex 配置保持不变。
 
 Codex 在信任 SessionStart hook 后可能把 `[hooks.state]` 写到受管标记内。升级器只接受由 `trusted_hash` 和可选 `enabled` 组成的严格 trust 状态，校验原受管内容后将这些状态原样迁到标记外；其它未知表或字段仍按“受管区块被修改”失败关闭。普通卸载同样保留迁出的 Codex trust 状态。
 
+如果配置被重新排版后只剩结束标记，升级器可在内存中恢复起始行、字段顺序、默认的 `enabled = true` 和两个超时值的整数表示。恢复后的主区块必须与原安装摘要一致。独立的相邻 MCP 表会移到受管区块之外，解析后的设置必须保持一致。标记冲突、未知字段、命令或工具变动仍会阻止升级。不要手工删除结束标记或安装记录。
+
+在 WSL/Linux 上，安装器会检查历史异常记录中仍存活的 PID。只有确认当前进程与记录的网关无关时才排除它。无法核实的进程仍阻止升级，安装器不会强制终止进程。
+
 `--skip-dependency-install` / `-SkipDependencyInstall` 仅用于离线测试。生成的 `install-state.json` 会标记 `incomplete`，adapter、hook 与 `service ensure` 都拒绝启动，不能作为可用安装。
 
-安装器只维护 `~/.codex/config.toml` 中带 installation ID 的区块：
+安装器按 `--codex-home`、`CODEX_HOME`、默认用户目录 `~/.codex` 的顺序选择主目录，只维护其 `config.toml` 中带 installation ID 的区块。
 
 - MCP `command` 固定指向 runtime venv；
-- 只启用 `list_databases`、`list_tables`、`describe_table`；
+- 启用 `list_databases`、`list_tables`、`describe_table`、`query`、`explain`、`database_stats`；
 - 通过 `default_tools_approval_mode = "writes"` 只审批非只读工具；
 - 注册同步 `SessionStart service ensure --hook`；
 - 不注册 `SessionEnd`；
@@ -55,15 +59,37 @@ Codex 在信任 SessionStart hook 后可能把 `[hooks.state]` 写到受管标�
 
 这些配置与当前 OpenAI 官方说明一致：Codex 支持本地 stdio MCP、`enabled_tools` 白名单和 `config.toml` 内联 hook。[MCP](https://developers.openai.com/codex/mcp) / [Hooks](https://learn.chatgpt.com/docs/hooks)
 
-### automatic approval review / 429
+### 从三个元数据工具升级
 
-旧 runtime 未给三个元数据工具声明只读属性，也未把 MCP 默认审批模式限制为写操作；调用可能误入 automatic approval review，并在审批服务限流时以 429 失败。使用上面的现有安装命令原地升级，确认安装成功后关闭并新开 Codex 会话，让新 adapter 注解和受管配置同时生效。
+升级前请核对已授权项目。升级后，所有已启用的连接都可以在原目标库内查询账号可见的业务数据，包括配置 schema 之外的表。项目 grant、enabled、active 和凭据沿用原有配置。没有新增权限模式。
+
+使用上面的安装命令原地升级，成功后新开 Codex 会话，确认已列出六个工具。可使用 `query(sql="SELECT 1")`、`explain(sql="SELECT 1")` 和 `database_stats(category="overview")` 做只读验收。分析实际耗时时再传 `analyze=true`。工具参数和事务限制见[服务端说明](../../mcp/database-schema-bootstrap/README.md#只读查询与分析)。
 
 不要通过 `psql`、Python 驱动、任意 SQL MCP 或读取连接密码绕过审批。若当前 Codex 版本不支持 `default_tools_approval_mode = "writes"`，先升级 Codex，再重新运行安装命令；安装器不会自动升级 Codex 或修改全局 `approvals_reviewer`。
 
 ### 多个 CODEX_HOME 共享 runtime
 
-`config.toml` 受管块中的 venv、adapter、runtime 和 SessionStart hook 都是绝对路径。如果备用 `CODEX_HOME` 只是隔离 Codex 登录方式和密钥，并且两个身份应共享相同数据库元数据权限，可以让备用配置继续指向主 `$HOME/.codex/database-schema-bootstrap`；主 runtime 只升级一次，但每个 `CODEX_HOME/config.toml` 都必须包含相同的三工具白名单和 `default_tools_approval_mode = "writes"`。
+`config.toml` 中的 venv、adapter、runtime 和 SessionStart hook 都使用绝对路径。多个登录环境可以共用主网关。先升级主运行时，再用 `--sync-configs` 同步已经指向它的备用目录。同步命令只修改数据库 MCP 区块，不安装依赖、不重启网关，也不会自动搜索其他目录。
+
+WSL/Linux 示例，假定下面两个备用目录已共用主网关。
+
+```bash
+sh ./tools/database-schema-bootstrap/install.sh \
+  --python "$(command -v python3)" --codex-home "$HOME/.codex"
+
+sh ./tools/database-schema-bootstrap/install.sh \
+  --python "$(command -v python3)" --codex-home "$HOME/.codex" \
+  --sync-configs "$HOME/.codex-env/.codex-one" "$HOME/.codex-env/.codex-two"
+```
+
+Windows PowerShell 同步示例。
+
+```powershell
+.\tools\database-schema-bootstrap\install.ps1 -CodexHome "$HOME\.codex" `
+  -SyncConfigs @("$HOME\.codex-env\.codex-one", "$HOME\.codex-env\.codex-two")
+```
+
+备用目录必须已有独立的 `config.toml`，且数据库区块的安装 ID、命令、路径、审批策略和 hook 都与主安装匹配。同步接受原有三工具或当前六工具白名单。所有目标先校验再写入，任一目标不匹配时停止。重复同步相同配置会报告更新 0 份。完成后新开 Codex 会话。
 
 不要为同步配置而重新复制整个 `.codex`。整目录复制会同时复制登录资料、瞬时 service state 和路径绑定的 install-state。若两个 Codex 身份也必须隔离数据库连接、密码或项目授权，则应分别安装 runtime，并分别执行 connection/project 配置。
 
@@ -358,4 +384,4 @@ WSL/Linux：
 
 夹具只启动一个 FakeGateway，同时给两个临时 Git 项目分配不同 project/connection ID，并打印两条 `codex exec -C` 命令。两个结果必须分别返回自己的 marker 表名。
 
-真实 PostgreSQL 发布验收只能通过三个 MCP 工具完成；禁止用 `psql` 或 Python 直连替代。Windows 普通用户与 WSL 普通用户都完成安装、启动、复用、停止、升级和卸载门禁前，不宣称跨平台发布完成。
+真实 PostgreSQL 发布验收只能通过六个 MCP 工具完成；禁止用 `psql` 或 Python 直连替代。Windows 普通用户与 WSL 普通用户都完成安装、启动、复用、停止、升级和卸载门禁前，不宣称跨平台发布完成。

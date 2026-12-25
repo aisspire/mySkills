@@ -2,7 +2,7 @@
 
 这里收集了可在项目中使用的 AI 技能。用 Windows PowerShell 的 `getskill` 可以把单个技能或整套工作流链接到 Windows 或 WSL 项目。技能的能力、依赖和使用方式见各自的 `SKILL.md`。
 
-[选择技能](#技能目录) · [安装与使用](#安装与使用) · [WSL 项目](#从-windows-powershell-安装到-wsl-ubuntu) · [高德配置](#高德查询与选址) · [数据库配置](#数据库元数据网关)
+[选择技能](#技能目录) · [安装与使用](#安装与使用) · [WSL 项目](#从-windows-powershell-安装到-wsl-ubuntu) · [高德配置](#高德查询与选址) · [数据库配置](#数据库只读网关)
 
 ## 技能目录
 
@@ -14,7 +14,7 @@
 | 设计、实现或审查前端界面，检查响应式布局与可访问性 | [ui-frontend-workflow](./.agents/skills/ui-frontend-workflow/SKILL.md) |
 | 将本地参考图转成独立 HTML/CSS 插画，需要离线 Python 工具 | [image-to-css-art](./.agents/skills/image-to-css-art/SKILL.md) |
 | 从代码、配置和测试还原后端业务流程，检查功能是否完整 | [functionality-check](./.agents/skills/functionality-check/SKILL.md) |
-| 查询 PostgreSQL 库、表和字段，需另行配置本机网关 | [database-schema-bootstrap](./.agents/skills/database-schema-bootstrap/SKILL.md) |
+| 查询 PostgreSQL 结构、数据、执行计划和统计信息，需另行配置本机网关 | [database-schema-bootstrap](./.agents/skills/database-schema-bootstrap/SKILL.md) |
 | 整理排查经验、复盘和可复用结论 | [experience-capture](./.agents/skills/experience-capture/SKILL.md) |
 | 查询地点和周边设施、比较通勤路线、核实网页信息，按需评估租房区域与房源 | [rent-settle](./.agents/skills/rent-settle/SKILL.md) |
 
@@ -91,9 +91,9 @@ python3 .agents/skills/rent-settle/scripts/amap.py --check
 
 [高德查询参数](./.agents/skills/rent-settle/references/amap.md) · [网页核验](./.agents/skills/rent-settle/references/browser.md) · [租房扩展](./.agents/skills/rent-settle/references/rental.md)
 
-## 数据库元数据网关
+## 数据库只读网关
 
-`getskill` 只安装技能文件。使用 `database-schema-bootstrap` 还需在运行 Codex 的环境中安装 v2 网关，配置 PostgreSQL 连接并为目标 Git 项目授权。AI 只使用 `list_databases`、`list_tables` 和 `describe_table` 读取元数据，不读取密码或执行任意 SQL。
+`getskill` 只安装技能文件。使用 `database-schema-bootstrap` 还需在运行 Codex 的环境中安装 v2 网关，配置 PostgreSQL 连接并为目标 Git 项目授权。原有三个结构工具继续可用。升级后，已授权并启用的连接还可通过 `query`、`explain` 和 `database_stats` 读取目标库中账号可见的数据、计划与统计。业务表在 SQL 中需带 schema，如 `public.orders`。网关不提供写入、管理命令或凭据接口。
 
 要求已有 Python 3.11+。在本仓库根目录按平台选择安装命令。Windows 与 WSL/Linux 分别安装，独立管理运行时、连接凭据和授权。已有 Windows v1 安装的用户请先阅读[迁移说明](./tools/database-schema-bootstrap/README.md#v1-边界)，v2 不自动迁移旧凭据。
 

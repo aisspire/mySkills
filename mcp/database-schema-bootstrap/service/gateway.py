@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import pathlib
+import threading
 from typing import Any, Callable
 
 from .config import (
     ACCESS_RELATIVE_PATH,
+    PostgresProfile,
     assert_secure_config_permissions,
     load_access,
     load_connections,
     load_projects,
     load_secrets,
 )
-from .errors import ConfigError, ConnectionUnavailableError
+from .errors import ConfigError, ConnectionUnavailableError, MetadataError
 from .path_identity import canonical_project_root
 from .postgres_metadata import ConnectFactory, PostgresMetadataService
 from .protocol import MetadataRequest, parse_metadata_request
@@ -21,7 +23,7 @@ UNAVAILABLE_MESSAGE = "Current project connection is unavailable."
 
 
 class MetadataGateway:
-    """Authorize a project/connection pair and execute one fixed catalog operation."""
+    """Authorize a project/connection pair and execute one read-only operation."""
 
     def __init__(
         self,
@@ -33,11 +35,13 @@ class MetadataGateway:
         self.config_root = pathlib.Path(config_root)
         self._connect_factory = connect_factory
         self._service_factory = service_factory
+        self._lock = threading.Lock()
+        self._active: dict[str, int] = {}
 
     def _unavailable(self) -> ConnectionUnavailableError:
         return ConnectionUnavailableError(UNAVAILABLE_MESSAGE)
 
-    def _authorize(self, request: MetadataRequest) -> tuple[Any, str]:
+    def _authorize(self, request: MetadataRequest) -> tuple[PostgresProfile, str]:
         assert_secure_config_permissions(self.config_root)
         projects = load_projects(self.config_root / "projects.json")
         connections = load_connections(self.config_root / "connections.json")
@@ -76,6 +80,22 @@ class MetadataGateway:
     def execute(self, payload: object) -> Any:
         request = parse_metadata_request(payload)
         profile, password = self._authorize(request)
+        key = request.connection_id
+        with self._lock:
+            if self._active.get(key, 0) >= 2:
+                raise MetadataError("Connection is busy.")
+            self._active[key] = self._active.get(key, 0) + 1
+        try:
+            return self._dispatch(request, profile, password)
+        finally:
+            with self._lock:
+                self._active[key] -= 1
+                if not self._active[key]:
+                    del self._active[key]
+
+    def _dispatch(
+        self, request: MetadataRequest, profile: PostgresProfile, password: str
+    ) -> Any:
         service = self._service_factory(
             profile,
             password,
@@ -93,5 +113,12 @@ class MetadataGateway:
             ]
         if request.operation == "describe_table" and request.table is not None:
             result = service.describe_table(request.table)
-            return {"connection_id": request.connection_id, **result}
-        raise self._unavailable()
+        elif request.operation == "query":
+            result = service.query(request.sql, request.max_rows)
+        elif request.operation == "explain":
+            result = service.explain(request.sql, request.analyze, request.buffers)
+        elif request.operation == "database_stats":
+            result = service.database_stats(request.category, request.table)
+        else:
+            raise self._unavailable()
+        return {"connection_id": request.connection_id, **result}

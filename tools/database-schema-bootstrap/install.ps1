@@ -2,6 +2,7 @@
 param(
     [string]$PythonPath,
     [string]$CodexHome,
+    [string[]]$SyncConfigs,
     [switch]$SkipDependencyInstall
 )
 
@@ -27,6 +28,10 @@ if (-not [string]::IsNullOrWhiteSpace($CodexHome)) {
 }
 if ($SkipDependencyInstall) {
     $arguments += '--skip-dependency-install'
+}
+if ($SyncConfigs) {
+    $arguments += '--sync-configs'
+    $arguments += $SyncConfigs
 }
 
 & $launcher @arguments

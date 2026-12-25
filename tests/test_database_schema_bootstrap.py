@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -40,7 +42,7 @@ from control import (  # noqa: E402
     add_exclude_marker,
     remove_exclude_marker,
 )
-from install import Installer  # noqa: E402
+from install import Installer, _unrelated_linux_process  # noqa: E402
 from installer_common import (  # noqa: E402
     InstallError,
     inspect_managed_config,
@@ -72,12 +74,14 @@ from service.config import (  # noqa: E402
 from service.errors import (  # noqa: E402
     ConfigError,
     ConnectionUnavailableError,
+    MetadataError,
     PolicyError,
 )
 from service.gateway import MetadataGateway, UNAVAILABLE_MESSAGE  # noqa: E402
 from service.http_server import MAX_REQUEST_BYTES, MetadataHttpServer  # noqa: E402
 from service.postgres_metadata import PostgresMetadataService  # noqa: E402
 from service.protocol import parse_metadata_request  # noqa: E402
+from service.sql_policy import validate_query  # noqa: E402
 from service.runtime_state import (  # noqa: E402
     remove_ready_state_if_owned,
     write_ready_state,
@@ -189,6 +193,9 @@ class FakeCursor:
     def execute(self, query: str, params: object | None = None) -> None:
         self.calls.append((query, params))
 
+    def fetchone(self):
+        return ("on",)
+
     def fetchall(self):
         return self.responses.pop(0)
 
@@ -198,7 +205,8 @@ class FakeConnection:
         self.cursor_instance = FakeCursor(responses)
         self.closed = False
 
-    def transaction(self):
+    def transaction(self, *, force_rollback):
+        self.force_rollback = force_rollback
         return FakeTransaction()
 
     def cursor(self):
@@ -301,6 +309,7 @@ class PostgresAndProtocolTests(unittest.TestCase):
         self.assertEqual(captured["password"], "secret-value")
         self.assertNotIn("secret-value", json.dumps(result))
         self.assertIn("SET TRANSACTION READ ONLY", connection.cursor_instance.calls[0][0])
+        self.assertTrue(connection.force_rollback)
         self.assertTrue(connection.closed)
 
     def test_fixed_table_queries_are_parameterized_and_table_injection_is_rejected(self):
@@ -309,13 +318,13 @@ class PostgresAndProtocolTests(unittest.TestCase):
             profile(), "secret-value", connect_factory=lambda **_: connection
         )
         self.assertEqual(service.list_tables()[0]["table"], "users")
-        query, params = connection.cursor_instance.calls[1]
+        query, params = connection.cursor_instance.calls[2]
         self.assertIn("information_schema.tables", query)
         self.assertEqual(params, ("public",))
         with self.assertRaises(PolicyError):
             service.describe_table("users; SELECT 1")
 
-    def test_protocol_accepts_exact_three_operations_and_rejects_sql_or_extra_fields(self):
+    def test_protocol_accepts_only_registered_operations_and_rejects_sql_or_extra_fields(self):
         base = {
             "version": 2,
             "project_id": "33333333-3333-4333-8333-333333333333",
@@ -333,6 +342,199 @@ class PostgresAndProtocolTests(unittest.TestCase):
         ):
             with self.assertRaises(PolicyError):
                 parse_metadata_request(payload)
+
+
+HAS_PGLAST = importlib.util.find_spec("pglast") is not None
+
+
+class ReadOnlyTests(unittest.TestCase):
+    @staticmethod
+    def payload(**kwargs):
+        return dict(
+            version=2, project_id="33333333-3333-4333-8333-333333333333",
+            project_root="/test", connection_id="erp-ro", **kwargs,
+        )
+
+    def test_operation_specific_fields_types_and_bounds(self):
+        def request(**fields):
+            return parse_metadata_request(self.payload(**fields))
+
+        self.assertEqual(request(operation="query", sql="SELECT 1").max_rows, 200)
+        self.assertFalse(request(operation="explain", sql="SELECT 1").analyze)
+        for limit in [0, 1001, True, 2.5, None, "10"]:
+            with self.assertRaises(PolicyError):
+                request(operation="query", sql="SELECT 1", max_rows=limit)
+        for fields in (
+            dict(operation="query"), dict(operation="query", sql=None),
+            dict(operation="query", sql="查询" * 12000),
+            dict(operation="query", sql="SELECT 1", read_only=False),
+            dict(operation="explain", sql="SELECT 1", analyze=1),
+            dict(operation="explain", sql="SELECT 1", buffers=True),
+            dict(operation="explain", sql="SELECT 1", options="ANALYZE"),
+            dict(operation="database_stats", category="reset"),
+            dict(operation="database_stats", category="activity", table="a"),
+            dict(operation="database_stats", category="indexes", table="a.b"),
+            dict(operation="list_tables", sql="SELECT 1"),
+        ):
+            with self.subTest(fields=fields.keys()), self.assertRaises(PolicyError):
+                request(**fields)
+
+    def test_missing_parser_and_failed_readonly_check_never_run_query(self):
+        factory = mock.Mock()
+        service = PostgresMetadataService(profile(), "fixture", connect_factory=factory)
+        with mock.patch.dict(sys.modules, {"pglast": None}), self.assertRaises(PolicyError):
+            service.query("SELECT 1", 1)
+        factory.assert_not_called()
+        for value in [("off",), None]:
+            conn = FakeConnection([])
+            factory.return_value = conn
+            cursor = conn.cursor()
+            cursor.fetchone = mock.Mock(return_value=value)
+            with self.assertRaises(MetadataError):
+                service.list_tables()
+            self.assertTrue(conn.closed and conn.force_rollback)
+            self.assertEqual(len(cursor.calls), 2)
+            self.assertIn("transaction_read_only", cursor.calls[1][0])
+
+    @unittest.skipUnless(HAS_PGLAST, "Requires pglast")
+    def test_readonly_ast_supports_real_analytics(self):
+        for sql in (
+            "SELECT * FROM public.users",
+            "SELECT 'hello' LIKE 'he%' ESCAPE '#'",
+            "SELECT 'DELETE; SET' AS text /* UPDATE */;",
+            "SELECT u.id, sum(o.amount) FROM public.users u LEFT JOIN public.orders o "
+            "ON u.id=o.uid WHERE u.id BETWEEN 1 AND 20 GROUP BY u.id HAVING count(*)>0",
+            "WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<10) "
+            "SELECT n, row_number() OVER (ORDER BY n) FROM t",
+            "SELECT payload->>'a', count(*) FILTER (WHERE x IS NOT NULL) "
+            "FROM app.events GROUP BY 1 ORDER BY 2 DESC LIMIT 20",
+            "SELECT pg_catalog.date_trunc('day', now()), 1::int, current_date",
+            "SELECT * FROM generate_series(1, 5) s WHERE s = ANY(ARRAY[1,2])",
+            "SELECT x FROM public.t WHERE EXISTS (SELECT 1 FROM public.a)",
+        ):
+            with self.subTest(sql=sql):
+                validate_query(sql)
+
+    @unittest.skipUnless(HAS_PGLAST, "Requires pglast")
+    def test_query_and_plan_deny_unsafe_nodes_before_connect(self):
+        factory = mock.Mock()
+        service = PostgresMetadataService(profile(), "fixture", connect_factory=factory)
+        for sql in (
+            "SELECT 1; SELECT 2", "SELECT 1\x00", "COMMIT", "SET ROLE foo",
+            "UPDATE t SET x=1", "SELECT 1 INTO t", "SELECT * FROM t FOR UPDATE",
+            "WITH t AS (DELETE FROM foo RETURNING *) SELECT * FROM t",
+            "SELECT * FROM (SELECT * FROM t FOR SHARE) x",
+            "SELECT 1 UNION SELECT pg_sleep(1)", "SELECT pg_catalog.set_config('a','b',false)",
+            "SELECT pg_advisory_lock(1)", "SELECT pg_cancel_backend(1)",
+            "SELECT pg_notify('a','b')", "SELECT nextval('x')", "SELECT app.count(*) FROM t",
+            "SELECT count(*) FILTER (WHERE custom_fn()) FROM t",
+            "SELECT * FROM t ORDER BY x USING OPERATOR(app.<)",
+            "SELECT 1 OPERATOR(app.+) 2", "SELECT 'x'::app.text", "SELECT 1::customtype",
+            "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "COPY t TO STDOUT",
+            "EXPLAIN ANALYZE SELECT 1", "ANALYZE t", "VACUUM", "DO 'x'", "SELECT (",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(PolicyError):
+                    service.query(sql, 1)
+                with self.assertRaises(PolicyError):
+                    service.explain(sql, True, True)
+        factory.assert_not_called()
+
+    def connection(self):
+        conn = FakeConnection([])
+        cursor = conn.cursor()
+        cursor.execute = mock.Mock()
+        cursor.description = [mock.Mock(), mock.Mock()]
+        for col in cursor.description:
+            col.name = "value"
+        cursor.stream = mock.Mock(return_value=(row for row in [(1, b"x"), (2, None)]))
+        return conn
+
+    @unittest.skipUnless(HAS_PGLAST, "Requires pglast")
+    def test_stream_limits_and_original_sql(self):
+        conn = self.connection()
+        factory = mock.Mock(return_value=conn)
+        service = PostgresMetadataService(profile(), "fixture", connect_factory=factory)
+        sql = "SELECT * FROM public.t WHERE id % 2 = 0"
+        result = service.query(sql, 1)
+        self.assertEqual(result, dict(columns=["value", "value"], rows=[[1, "\\x78"]], truncated=True))
+        conn.cursor().stream.assert_called_once_with(sql, None)
+        self.assertTrue(conn.closed and conn.force_rollback)
+        options = factory.call_args.kwargs["options"]
+        self.assertIn("search_path=pg_catalog", options)
+        self.assertIn("default_transaction_read_only=on", options)
+        self.assertIn("standard_conforming_strings=on", options)
+        self.assertEqual(conn.cursor().execute.call_args_list, [
+            mock.call("SET TRANSACTION READ ONLY"),
+            mock.call("SELECT pg_catalog.current_setting('transaction_read_only')"),
+        ])
+
+    def test_response_budget_and_unusual_types(self):
+        from decimal import Decimal
+        from service.results import read_rows
+        cursor = self.connection().cursor()
+        cursor.stream = lambda *_: iter_rows()
+        def iter_rows():
+            yield Decimal("1.230"), float("nan")
+            yield "中文" * 80, None
+        with mock.patch("service.results.RESULT_BYTES", 100):
+            result = read_rows(cursor, "SELECT 1", None, 5)
+            self.assertEqual(result["rows"], [["1.230", "nan"]])
+            self.assertTrue(result["truncated"])
+        with mock.patch("service.results.RESULT_BYTES", 10), self.assertRaises(MetadataError):
+            read_rows(cursor, "SELECT 1", None, 5)
+
+    @unittest.skipUnless(HAS_PGLAST, "Requires pglast")
+    def test_explain_options_built_by_service(self):
+        for analyze in [False, True]:
+            conn = self.connection()
+            conn.cursor().fetchone = mock.Mock(side_effect=[("on",), ([{"Plan": {}}],)])
+            service = PostgresMetadataService(profile(), "fixture", connect_factory=lambda **_: conn)
+            result = service.explain("SELECT 1", analyze, analyze)
+            self.assertEqual(result["plan"], [{"Plan": {}}])
+            options = "FORMAT JSON" + (", ANALYZE TRUE, BUFFERS TRUE" if analyze else "")
+            conn.cursor().execute.assert_called_with(f"EXPLAIN ({options}) SELECT 1", prepare=True)
+            self.assertEqual(any("15000" in c.args[0] for c in conn.cursor().execute.call_args_list), analyze)
+            self.assertTrue(conn.closed and conn.force_rollback)
+
+    @unittest.skipUnless(
+        HAS_PGLAST and importlib.util.find_spec("psycopg"), "Requires pglast and psycopg"
+    )
+    def test_stats_sql_parses_and_extension_schema_is_quoted(self):
+        from pglast import parse_sql
+        from service.stats import CATEGORIES, stats_statement
+
+        cursor = mock.Mock()
+        cursor.fetchone.return_value = ('Stats "schema"',)
+        for category in CATEGORIES:
+            with self.subTest(category=category):
+                query, params = stats_statement(cursor, category, "public", None)
+                if category == "slow_queries":
+                    query = query.as_string()
+                    self.assertIn('"Stats ""schema""".pg_stat_statements', query)
+                    self.assertIn("mean_exec_time DESC", query)
+                if params:
+                    query = query.replace("%s", "$1")
+                self.assertEqual(len(parse_sql(query)), 1)
+        self.assertEqual(len(parse_sql(cursor.execute.call_args.args[0])), 1)
+
+    def test_stats_parameterize_table_and_do_not_install_missing_extension(self):
+        for category in ["overview", "activity", "locks", "tables", "indexes", "storage", "slow_queries"]:
+            conn = self.connection()
+            service = PostgresMetadataService(profile(), "fixture", connect_factory=lambda **_: conn)
+            if category == "slow_queries":
+                conn.cursor().fetchone = mock.Mock(side_effect=[("on",), None])
+                with self.assertRaises(MetadataError):
+                    service.database_stats(category, None)
+                conn.cursor().stream.assert_not_called()
+            else:
+                table = "orders" if category in ("tables", "indexes", "storage") else None
+                result = service.database_stats(category, table)
+                query, params = conn.cursor().stream.call_args.args
+                self.assertNotIn("orders", query)
+                self.assertEqual(params, ("public", table) if table else None)
+                self.assertEqual(result["category"], category)
+            self.assertTrue(conn.closed and conn.force_rollback)
 
 
 class GatewayTests(unittest.TestCase):
@@ -452,6 +654,61 @@ class GatewayTests(unittest.TestCase):
         (self.config / "projects.json").write_text("{broken", encoding="utf-8")
         with self.assertRaises(ConfigError):
             self.gateway.execute(self.payload())
+
+    def test_query_capacity_released_even_after_errors(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        ready = threading.Barrier(3, timeout=5)
+        finish = threading.Event()
+
+        def busy(*_):
+            ready.wait()
+            finish.wait(5)
+            raise MetadataError("Expected fixture failure.")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with mock.patch.object(self.gateway, "_dispatch", side_effect=busy):
+                jobs = [pool.submit(self.gateway.execute, self.payload()) for _ in range(2)]
+                try:
+                    ready.wait()
+                    with self.assertRaisesRegex(MetadataError, "busy"):
+                        self.gateway.execute(self.payload())
+                finally:
+                    finish.set()
+                for job in jobs:
+                    with self.assertRaisesRegex(MetadataError, "fixture"):
+                        job.result()
+        self.assertEqual(self.gateway.execute(self.payload())[0]["table"], "erp-ro")
+
+    @unittest.skipUnless(HAS_PGLAST, "Requires pglast")
+    def test_raw_http_cannot_skip_policy_or_project_authorization(self):
+        http = HttpTests()
+        self.addCleanup(http.doCleanups)
+        factory = mock.Mock()
+        gateway = MetadataGateway(self.config, connect_factory=factory)
+        server, _ = http.start_server(gateway)
+        base = self.payload(operation="query")
+        for change, expected in [
+            (dict(sql="UPDATE private_marker SET value=1"), 400),
+            (dict(sql="SELECT 1; COMMIT"), 400),
+            (dict(sql="SELECT 1", skip_policy=True), 400),
+            (dict(operation="explain", sql="SELECT 1 INTO private_marker", analyze=True), 400),
+            (dict(sql="SELECT 1", connection_id="reporting-ro"), 403),
+            (dict(sql="SELECT 1", project_root=str(self.root)), 403),
+        ]:
+            status, result = http.request(
+                server, "POST", "/v2/metadata", json.dumps({**base, **change})
+            )
+            self.assertEqual(status, expected)
+            self.assertNotIn("private_marker", json.dumps(result))
+        factory.assert_not_called()
+        factory.side_effect = ValueError("private_marker")
+        status, result = http.request(
+            server, "POST", "/v2/metadata", json.dumps(dict(base, sql="SELECT 1"))
+        )
+        self.assertEqual(status, 422)
+        self.assertNotIn("private_marker", json.dumps(result))
+        factory.assert_called_once()
 
 
 class HttpTests(unittest.TestCase):
@@ -741,7 +998,7 @@ class AdapterRoutingTests(unittest.TestCase):
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipIf(Client is None, "MCP SDK test client is unavailable in this interpreter")
-    async def test_exact_three_tools_accept_optional_connection_id(self):
+    async def test_exact_six_tools_accept_optional_connection_id(self):
         class FakeClient:
             def list_databases(self, connection_id=None):
                 return [{"connection_id": connection_id or "active", "database": "app"}]
@@ -761,7 +1018,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(
             {tool.name for tool in tools.tools},
-            {"list_databases", "list_tables", "describe_table"},
+            {"list_databases", "list_tables", "describe_table", "query", "explain", "database_stats"},
         )
         for tool in tools.tools:
             self.assertIsNotNone(tool.annotations)
@@ -775,6 +1032,43 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("idempotentHint", annotations)
         self.assertNotIn("execute_sql", repr(tools))
         self.assertIn("erp-ro", repr(result))
+
+    @unittest.skipUnless(Client is not None and HAS_PGLAST, "Requires MCP and pglast")
+    async def test_six_tool_route_with_real_gateway_and_fake_database(self):
+        fixture = GatewayTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        http = HttpTests()
+        self.addCleanup(http.doCleanups)
+        fake = ReadOnlyTests()
+        query, explain, stats = (fake.connection() for _ in range(3))
+        explain.cursor().fetchone = mock.Mock(side_effect=[("on",), ([{"Plan": {}}],)])
+        factory = mock.Mock(side_effect=[query, explain, stats])
+        gateway = MetadataGateway(fixture.config, connect_factory=factory)
+        server, _ = http.start_server(gateway)
+        runtime = AdapterRoutingTests()
+        runtime.setUp()
+        self.addCleanup(runtime.doCleanups)
+        port = server.server_address[1]
+        write_ready_state(
+            runtime.runtime / "state" / "service.json",
+            endpoint=f"http://127.0.0.1:{port}", port=port, installation_id="installation-id",
+            instance_token="test-token", process_identity="process-id",
+        )
+        router = ProjectMetadataRouter(runtime.runtime, project_root_resolver=lambda: fixture.project)
+        async with Client(create_server(router)) as client:
+            for name, args, expected in [
+                ("query", {"sql": "SELECT * FROM public.t", "max_rows": 1}, "truncated"),
+                ("explain", {"sql": "SELECT 1", "analyze": True, "buffers": True}, "Plan"),
+                ("database_stats", {"category": "indexes", "table": "users"}, "indexes"),
+            ]:
+                result = await client.call_tool(name, args)
+                self.assertIn("erp-ro", repr(result))
+                self.assertIn(expected, repr(result))
+                self.assertNotIn("erp-secret", repr(result))
+        self.assertEqual(factory.call_count, 3)
+        self.assertEqual(stats.cursor().stream.call_args.args[1], ("public", "users"))
+        self.assertTrue(all(conn.closed and conn.force_rollback for conn in (query, explain, stats)))
 
 
 class FakeGatewayE2ETests(unittest.TestCase):
@@ -1156,18 +1450,20 @@ class InstallerAndUninstallerTests(unittest.TestCase):
             skip_dependency_install=True,
         )
 
-    def test_managed_block_uses_dedicated_venv_read_only_approval_and_three_tools(self):
+    def test_managed_block_uses_dedicated_venv_read_only_approval_and_six_tools(self):
         runtime = self.codex_home / "database-schema-bootstrap"
         block = managed_config_block("11111111-1111-4111-8111-111111111111", runtime, venv_python(runtime))
         self.assertIn(str(venv_python(runtime)), block)
-        self.assertIn('enabled_tools = ["list_databases", "list_tables", "describe_table"]', block)
+        self.assertIn('enabled_tools = ["list_databases", "list_tables", "describe_table", "query", "explain", "database_stats"]', block)
         self.assertIn('default_tools_approval_mode = "writes"', block)
         self.assertNotIn('"approve"', block)
         self.assertNotIn("tool_approval_modes", block)
         self.assertIn("[[hooks.SessionStart]]", block)
         self.assertNotIn("SessionEnd", block)
 
-        old_block = block.replace('default_tools_approval_mode = "writes"\n', "")
+        old_block = block.replace('default_tools_approval_mode = "writes"\n', "").replace(
+            ', "query", "explain", "database_stats"', ""
+        )
         old_block_with_state, hook_state = with_codex_hook_state(
             old_block,
             "/home/example/.codex/config.toml",
@@ -1190,6 +1486,129 @@ class InstallerAndUninstallerTests(unittest.TestCase):
         self.assertNotIn(old_block, content)
         self.assertIn(hook_state, content)
         self.assertLess(content.index(block), content.index(hook_state))
+
+    def rewritten_config(self, block, neighboring=""):
+        lines = block.splitlines()
+        table_end = lines.index("[[hooks.SessionStart]]")
+        settings = {s.split(" = ")[0]: s for s in lines[2:table_end] if s}
+        return "\n".join([
+            'model = "keep"', "", lines[1], settings["command"], settings["args"],
+            "startup_timeout_sec = 30.0", "tool_timeout_sec = 30.0",
+            settings["default_tools_approval_mode"], settings["enabled_tools"],
+            "", neighboring, *lines[table_end:], "", "[hooks.state]", "",
+        ])
+
+    def test_recover_missing_start_with_original_hash_and_preserve_other_mcp(self):
+        runtime = self.installer().install()
+        config = self.codex_home / "config.toml"
+        state_path = runtime / "install-state.json"
+        state = json.loads(state_path.read_text())
+        _, block = inspect_managed_config(config.read_text())
+        old = block.replace(', "query", "explain", "database_stats"', "")
+        state["config_block_hash"] = hashlib.sha256(old.encode()).hexdigest()
+        atomic_write_json(state_path, state)
+        neighbor = '[mcp_servers.other]\nurl = "https://example.test"\n'
+        rewritten = self.rewritten_config(old, neighbor)
+        config.write_text(rewritten)
+        with self.assertRaises(InstallError):
+            inspect_managed_config(rewritten)
+        self.installer().install()
+        result = config.read_text()
+        self.assertEqual(inspect_managed_config(result)[1], block)
+        self.assertIn(neighbor, result)
+        self.assertIn("[hooks.state]", result)
+        self.assertEqual(tomllib.loads(result)["model"], "keep")
+
+    def test_recovery_rejects_tampering_and_missing_ownership(self):
+        runtime = self.installer().install()
+        config = self.codex_home / "config.toml"
+        owner, block = inspect_managed_config(config.read_text())
+        content = self.rewritten_config(block)
+        for edited in (
+            content.replace("30.0", "31.0"),
+            content.replace("enabled_tools =", "enabled = false\nenabled_tools ="),
+            content.replace('"writes"', '"approve"'),
+            content.replace("command =", "unowned = true\ncommand =", 1),
+            content.replace(owner, str(uuid.uuid4())),
+            content.replace("mcp_server.py", "untrusted.py"),
+            content.replace('type = "command"', 'type = "unexpected"'),
+            content.replace("# <<<", "# >>>"),
+            content + block.splitlines()[-1],
+        ):
+            config.write_text(edited)
+            with self.assertRaises(InstallError):
+                self.installer().install()
+            self.assertEqual(config.read_text(), edited)
+        (runtime / "install-state.json").unlink()
+        config.write_text(content)
+        with self.assertRaises(InstallError):
+            self.installer().install()
+
+    def test_sync_validates_all_homes_before_writing_and_is_idempotent(self):
+        installer = self.installer()
+        runtime = installer.install()
+        state_path = runtime / "install-state.json"
+        state = json.loads(state_path.read_text())
+        main = self.codex_home / "config.toml"
+        primary = main.read_text()
+        _, block = inspect_managed_config(primary)
+        old = block.replace(', "query", "explain", "database_stats"', "")
+        homes = [self.root / "a", self.root / "b"]
+        for home in homes:
+            home.mkdir()
+        first, second = [home / "config.toml" for home in homes]
+        before = ('model = "first"\n' + old + "\n").replace("\n", "\r\n").encode()
+        first.write_bytes(before)
+        second.write_text(old.replace("mcp_server.py", "other.py"))
+        with self.assertRaises(InstallError):
+            installer.sync_configs(homes)
+        state["dependency_installation"] = "completed"
+        atomic_write_json(state_path, state)
+        with self.assertRaises(InstallError):
+            installer.sync_configs(homes)
+        self.assertEqual(first.read_bytes(), before)
+        second.write_text(self.rewritten_config(old, '[mcp_servers.other]\nurl = "keep"\n'))
+        original_second = second.read_bytes()
+        def fail_second(path, data):
+            if path == second:
+                raise OSError("write failed")
+            path.write_bytes(data)
+        with mock.patch("install.atomic_write_bytes", side_effect=fail_second):
+            with self.assertRaises(OSError):
+                installer.sync_configs(homes)
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(second.read_bytes(), original_second)
+        self.assertEqual(installer.sync_configs(homes), [first, second])
+        self.assertEqual(installer.sync_configs(homes), [])
+        self.assertIn(b'\r\n', first.read_bytes())
+        self.assertEqual(tomllib.loads(first.read_text())["model"], "first")
+        self.assertEqual(tomllib.loads(second.read_text())["mcp_servers"]["other"]["url"], "keep")
+        for path in (first, second):
+            self.assertEqual(inspect_managed_config(path.read_text())[1], block)
+        self.assertEqual(main.read_text(), primary)
+        self.assertTrue(all(not (h / runtime.name).exists() for h in homes))
+
+    def test_concurrent_user_config_edit_is_not_overwritten(self):
+        installer = self.installer()
+        self.codex_home.mkdir()
+        path = self.codex_home / "config.toml"
+        def update(*_):
+            path.write_text('model = "concurrent"\n')
+        with mock.patch.object(installer, "_validate_staged_config", side_effect=update):
+            with self.assertRaisesRegex(InstallError, "changed during staging"):
+                installer.install()
+        self.assertEqual(path.read_text(), 'model = "concurrent"\n')
+        self.assertFalse(installer.runtime_root.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell launcher")
+    def test_explicit_python_overrides_foreign_codex_python(self):
+        result = subprocess.run(
+            ["sh", str(CONTROL_ROOT / "install.sh"), "--python", sys.executable, "--help"],
+            env={**os.environ, "CODEX_PYTHON": "missing-foreign-launcher"},
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--sync-configs", result.stdout)
 
     def test_upgrade_accepts_and_relocates_codex_hook_trust_state(self):
         runtime = self.installer().install()
@@ -1365,6 +1784,34 @@ class InstallerAndUninstallerTests(unittest.TestCase):
             Uninstaller(self.codex_home).uninstall(set(DEFAULT_CATEGORIES))
         self.assertTrue(runtime.exists())
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc check")
+    def test_only_proven_unrelated_linux_process_can_be_excluded(self):
+        installer = self.installer()
+        runtime = installer.runtime_root
+        python = venv_python(runtime)
+        python.parent.mkdir(parents=True)
+        python.touch()
+        proc = self.root / "proc"
+        process = proc / "1234"
+        process.mkdir(parents=True)
+        record = dict(pid=1234, process_identity=str(uuid.uuid4()), reason="health-or-identity-mismatch")
+        executable = process / "exe"
+        other = self.root / "other"
+        other.touch()
+        executable.symlink_to(other)
+        with mock.patch("install.pathlib.Path", return_value=proc):
+            self.assertFalse(_unrelated_linux_process(record, runtime))
+            for evidence in (str(runtime), "--process-identity", record["process_identity"]):
+                (process / "cmdline").write_bytes(b"other\0" + evidence.encode() + b"\0")
+                self.assertFalse(_unrelated_linux_process(record, runtime))
+            (process / "cmdline").write_bytes(b"other\0")
+            self.assertTrue(_unrelated_linux_process(record, runtime))
+            self.assertFalse(_unrelated_linux_process(dict(record, process_identity=None), runtime))
+            self.assertFalse(_unrelated_linux_process(dict(record, reason="shutdown-timeout"), runtime))
+            executable.unlink()
+            executable.symlink_to(python)
+            self.assertFalse(_unrelated_linux_process(record, runtime))
+
     def test_unverifiable_orphan_blocks_uninstall_before_any_mutation(self):
         runtime = self.installer().install()
         config_before = (self.codex_home / "config.toml").read_bytes()
@@ -1387,6 +1834,8 @@ class InstallerAndUninstallerTests(unittest.TestCase):
         )
         with self.assertRaises(UninstallError):
             Uninstaller(self.codex_home).uninstall(set(DEFAULT_CATEGORIES))
+        with self.assertRaisesRegex(InstallError, "unverifiable"):
+            self.installer().install()
         self.assertEqual((self.codex_home / "config.toml").read_bytes(), config_before)
         self.assertTrue((runtime / "install-state.json").exists())
 

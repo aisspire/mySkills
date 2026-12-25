@@ -6,13 +6,16 @@ from typing import Any, Callable, Iterator
 from .config import PostgresProfile
 from .errors import GatewayError, MetadataError
 from .policy import validate_table_name
+from .results import read_plan, read_rows
+from .sql_policy import validate_query
+from .stats import stats_statement
 
 
 ConnectFactory = Callable[..., Any]
 
 
 class PostgresMetadataService:
-    """Run fixed PostgreSQL catalog queries with one request-scoped password."""
+    """Run PostgreSQL read-only operations with one request-scoped password."""
 
     def __init__(
         self,
@@ -46,7 +49,12 @@ class PostgresMetadataService:
                 user=self.profile.user,
                 password=self._password,
                 connect_timeout=10,
-                options="-c statement_timeout=10000 -c lock_timeout=3000",
+                client_encoding="UTF8",
+                options=(
+                    "-c statement_timeout=10000 -c lock_timeout=3000 "
+                    "-c default_transaction_read_only=on -c search_path=pg_catalog "
+                    "-c standard_conforming_strings=on"
+                ),
             )
         except GatewayError:
             raise
@@ -57,9 +65,13 @@ class PostgresMetadataService:
     def _read_only_cursor(self, database: str) -> Iterator[Any]:
         connection = self._connect(database)
         try:
-            with connection.transaction():
+            with connection.transaction(force_rollback=True):
                 cursor = connection.cursor()
                 cursor.execute("SET TRANSACTION READ ONLY")
+                # 在任何外部 SQL 之前获取事务快照，确认数据库实际启用了只读。
+                cursor.execute("SELECT pg_catalog.current_setting('transaction_read_only')")
+                if cursor.fetchone() != ("on",):
+                    raise MetadataError("Read-only transaction could not be verified.")
                 yield cursor
         except GatewayError:
             raise
@@ -67,6 +79,23 @@ class PostgresMetadataService:
             raise MetadataError("PostgreSQL metadata query failed.") from exc
         finally:
             connection.close()
+
+    def query(self, sql: str, max_rows: int) -> dict[str, object]:
+        validate_query(sql)
+        with self._read_only_cursor(self.profile.database) as cursor:
+            return read_rows(cursor, sql, None, max_rows)
+
+    def explain(self, sql: str, analyze: bool, buffers: bool) -> dict[str, object]:
+        validate_query(sql)
+        with self._read_only_cursor(self.profile.database) as cursor:
+            if analyze:
+                cursor.execute("SET LOCAL statement_timeout = 15000")
+            return read_plan(cursor, sql, analyze, buffers)
+
+    def database_stats(self, category: str, table: str | None) -> dict[str, object]:
+        with self._read_only_cursor(self.profile.database) as cursor:
+            statement, params = stats_statement(cursor, category, self.profile.schema, table)
+            return {"category": category, **read_rows(cursor, statement, params, 1000)}
 
     def list_databases(self) -> list[dict[str, str]]:
         query = """

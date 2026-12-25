@@ -10,7 +10,7 @@ class ConfigError(GatewayError):
 
 
 class PolicyError(GatewayError):
-    """A service input violates the metadata-only policy."""
+    """A service input violates the read-only policy."""
 
 
 class MetadataError(GatewayError):

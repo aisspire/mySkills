@@ -180,7 +180,7 @@ def managed_config_block(
             )
         )
         + "]",
-        'enabled_tools = ["list_databases", "list_tables", "describe_table"]',
+        'enabled_tools = ["list_databases", "list_tables", "describe_table", "query", "explain", "database_stats"]',
         'default_tools_approval_mode = "writes"',
         "startup_timeout_sec = 30",
         "tool_timeout_sec = 30",
@@ -252,6 +252,65 @@ def _split_codex_hook_state(block: str) -> tuple[str, str | None]:
 def normalized_managed_config_block(block: str) -> str:
     normalized, _ = _split_codex_hook_state(block)
     return normalized
+
+
+def recover_codex_mcp_header(content: str, installation_id: str) -> str:
+    """仅为升级重建缺失的起始行。调用方仍须核对原安装记录中的区块摘要。"""
+    marker = "database-schema-bootstrap v2 managed id="
+    end = f"# <<< {marker}{installation_id} <<<"
+    header = "[mcp_servers.database-schema-bootstrap]"
+    lines = content.split("\n")
+    if content.count(marker) != 1 or lines.count(end) != 1 or lines.count(header) != 1:
+        return content
+
+    # Codex 重新序列化 MCP 表时可能重排字段并省略默认 enabled=true。
+    # 保留每一行原值，绝不从新版本模板补写命令、工具白名单或审批策略。
+    start = lines.index(header)
+    try:
+        hook = lines.index("[[hooks.SessionStart]]", start + 1, lines.index(end))
+        config = tomllib.loads(content)
+        server = config["mcp_servers"]["database-schema-bootstrap"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise InstallError("Cannot verify the incomplete v2 managed Codex block.") from exc
+    order = (
+        "command", "args", "enabled_tools", "default_tools_approval_mode",
+        "startup_timeout_sec", "tool_timeout_sec", "enabled",
+    )
+    fields = {}
+    neighboring_tables = []
+    for line in lines[start + 1 : hook]:
+        # 其他独立 MCP 表有时会被插在本表和 SessionStart 之间。
+        # 将它们原样移出受管区，不把用户配置纳入安装器所有权。
+        if line.startswith("["):
+            if not re.fullmatch(r"\[mcp_servers\.[a-zA-Z0-9_-]+\]", line):
+                raise InstallError("Ambiguous table before the v2 SessionStart hook.")
+        if neighboring_tables or line.startswith("["):
+            neighboring_tables.append(line)
+            continue
+        if not line:
+            continue
+        key, separator, _ = line.partition(" = ")
+        if not separator or key not in order or key in fields:
+            raise InstallError("Unexpected field in the incomplete v2 managed Codex block.")
+        if line in ("startup_timeout_sec = 30.0", "tool_timeout_sec = 30.0"):
+            line = f"{key} = 30"
+        fields[key] = line
+    if not isinstance(server, dict) or server.keys() != fields.keys():
+        raise InstallError("The incomplete v2 managed MCP table is ambiguous.")
+    fields.setdefault("enabled", "enabled = true")
+    lines[start:hook] = [
+        *neighboring_tables,
+        f"# >>> {marker}{installation_id} >>>", header,
+        *(fields[key] for key in order if key in fields), "",
+    ]
+    recovered = "\n".join(lines)
+    server.setdefault("enabled", True)
+    try:
+        if tomllib.loads(recovered) != config:
+            raise InstallError("Recovering the v2 boundary would change Codex settings.")
+    except tomllib.TOMLDecodeError as exc:
+        raise InstallError("Cannot isolate the v2 managed MCP table.") from exc
+    return recovered
 
 
 def replace_managed_config(content: str, block: str) -> str:

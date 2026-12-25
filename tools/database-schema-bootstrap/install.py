@@ -7,6 +7,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tomllib
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -22,6 +23,7 @@ from installer_common import (
     managed_file_manifest,
     normalized_managed_config_block,
     read_install_state,
+    recover_codex_mcp_header,
     replace_managed_config,
     sha256_bytes,
     sha256_file,
@@ -123,8 +125,39 @@ def _pid_alive(pid: object) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        return True
     return True
+
+
+def _unrelated_linux_process(record: dict[str, Any], runtime: pathlib.Path) -> bool:
+    """只排除已确认与历史网关无关的进程。没有足够证据时仍阻止升级。"""
+    identity = record.get("process_identity")
+    if (
+        sys.platform != "linux" or record.get("reason") != "health-or-identity-mismatch"
+        or not isinstance(identity, str)
+    ):
+        return False
+    try:
+        if str(uuid.UUID(identity)) != identity:
+            return False
+        proc = pathlib.Path("/proc") / str(record["pid"])
+        executable = (proc / "exe").resolve(strict=True)
+        if (
+            proc.stat().st_uid != os.getuid()
+            or executable == venv_python(runtime).resolve(strict=True)
+            or "python" in executable.name.lower()
+        ):
+            return False
+        # 不记录命令行，不向任何进程发送终止信号。
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        return bool(
+            argv[0] and os.fsencode(runtime / "service/server.py") not in argv
+            and os.fsencode(runtime) not in argv and identity.encode() not in argv
+            and b"--process-identity" not in argv
+            and (proc / "exe").resolve(strict=True) == executable
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 class Installer:
@@ -151,8 +184,7 @@ class Installer:
         except OSError as exc:
             raise InstallError("Codex config.toml could not be read.") from exc
 
-    def _detect_existing(self) -> dict[str, Any] | None:
-        content = self._config_content()
+    def _detect_existing(self, content: str) -> tuple[dict[str, Any] | None, str]:
         if contains_v1_marker(content):
             raise InstallError(_legacy_message(self.repo_root))
         state_path = self.runtime_root / "install-state.json"
@@ -164,19 +196,18 @@ class Installer:
             if isinstance(raw, dict) and raw.get("version") == 1:
                 raise InstallError(_legacy_message(self.repo_root))
             state = read_install_state(state_path)
+            content = recover_codex_mcp_header(content, str(state["installation_id"]))
             self._validate_existing_v2(state, content)
-            return state
+            return state, content
         if self.runtime_root.exists():
-            if is_strict_v2_data_layout(self.runtime_root):
-                return None
-            if any(self.runtime_root.iterdir()):
+            if not is_strict_v2_data_layout(self.runtime_root) and any(self.runtime_root.iterdir()):
                 raise InstallError(_legacy_message(self.repo_root))
         installation_id, block = inspect_managed_config(content)
         if installation_id is not None or block is not None:
             raise InstallError(
                 "A v2 managed Codex block exists without installation state; refusing ownership."
             )
-        return None
+        return None, content
 
     def _validate_existing_v2(self, state: dict[str, Any], content: str) -> None:
         if pathlib.Path(state["runtime_root"]).absolute() != self.runtime_root:
@@ -225,7 +256,10 @@ class Installer:
             if not isinstance(record, dict):
                 raise InstallError("Orphan process records are invalid; upgrade is blocked.")
             pid = record.get("pid")
-            if pid is None or _pid_alive(pid):
+            if (
+                type(pid) is not int or not 0 < pid <= 2**31 - 1
+                or (_pid_alive(pid) and not _unrelated_linux_process(record, self.runtime_root))
+            ):
                 raise InstallError(
                     "An unverifiable metadata service process blocks destructive upgrade."
                 )
@@ -368,9 +402,69 @@ class Installer:
             raise InstallError("The existing metadata daemon could not be verified and stopped.")
         self._blocking_orphans()
 
+    def sync_configs(self, homes: list[pathlib.Path]) -> list[pathlib.Path]:
+        """只同步已经引用本安装的备用配置，不复制 runtime 或用户设置。"""
+        state, _ = self._detect_existing(self._config_content())
+        if not state or state["dependency_installation"] != "completed":
+            raise InstallError("A complete primary installation is required for sync.")
+        installation_id = str(state["installation_id"])
+        current = managed_config_block(
+            installation_id, self.runtime_root, venv_python(self.runtime_root)
+        )
+        if sha256_bytes(current.encode()) != state["config_block_hash"]:
+            raise InstallError("Upgrade the primary runtime before syncing other homes.")
+        previous = current.replace(', "query", "explain", "database_stats"', "")
+        changes = {}
+        for home in homes:
+            path = home.expanduser().absolute() / "config.toml"
+            if not path.is_file() or path.is_symlink() or path.samefile(self.config_path):
+                raise InstallError(f"Expected an existing, separate config file: {path}")
+            original = path.read_bytes()
+            try:
+                content = original.decode("utf-8").replace("\r\n", "\n")
+                recovered = recover_codex_mcp_header(content, installation_id)
+                owner, block = inspect_managed_config(recovered)
+                if (
+                    owner != installation_id or not block
+                    or normalized_managed_config_block(block) not in (previous, current)
+                ):
+                    raise InstallError("Not a verified shared database MCP configuration.")
+                updated = replace_managed_config(recovered, current)
+                expected = tomllib.loads(content)
+                server = expected["mcp_servers"][RUNTIME_NAME]
+                server.setdefault("enabled", True)
+                server["enabled_tools"] = tomllib.loads(current)["mcp_servers"][RUNTIME_NAME]["enabled_tools"]
+                if tomllib.loads(updated) != expected:
+                    raise InstallError("Sync would affect unrelated settings.")
+            except (KeyError, TypeError, ValueError, InstallError) as exc:
+                raise InstallError(f"Cannot verify shared database MCP configuration: {path}") from exc
+            if updated != content:
+                if b"\r\n" in original:
+                    updated = updated.replace("\n", "\r\n")
+                changes[path] = original, updated.encode()
+
+        # 所有目录先校验，逐文件原子替换，失败时仅回退本次写入且未被用户改动的文件。
+        written = []
+        try:
+            for path, (original, updated) in changes.items():
+                if path.read_bytes() != original:
+                    raise InstallError(f"Config changed during sync: {path}")
+                atomic_write_bytes(path, updated)
+                written.append(path)
+        except (OSError, InstallError):
+            for path in reversed(written):
+                original, updated = changes[path]
+                if path.read_bytes() == updated:
+                    atomic_write_bytes(path, original)
+            raise
+        return written
+
     def install(self) -> pathlib.Path:
         self.codex_home.mkdir(parents=True, exist_ok=True)
-        existing = self._detect_existing()
+        config_before = self._config_content()
+        existing, verified_config = self._detect_existing(config_before)
+        if existing:
+            self._blocking_orphans()
         installation_id = (
             str(existing["installation_id"]) if existing else str(uuid.uuid4())
         )
@@ -380,8 +474,6 @@ class Installer:
         backup = self.runtime_root.with_name(
             f".{self.runtime_root.name}.{uuid.uuid4().hex}.backup"
         )
-        config_existed = self.config_path.exists()
-        config_before = self._config_content()
         moved_existing = False
         moved_staging = False
         try:
@@ -415,7 +507,11 @@ class Installer:
             }
             atomic_write_json(staging / "install-state.json", install_state, 0o600)
             _run(
-                [str(staged_python), "-B", str(staging / "service" / "server.py"), "--self-check"],
+                [
+                    str(staged_python), "-B", str(staging / "service" / "server.py"),
+                    "--self-check",
+                    *(["--check-dependencies"] if dependency_status == "completed" else []),
+                ],
                 label="Metadata service self-check",
             )
             if dependency_status == "completed":
@@ -430,13 +526,17 @@ class Installer:
                     ],
                     label="MCP adapter self-check",
                 )
+            updated_config = replace_managed_config(verified_config, block)
+            if self._config_content() != config_before:
+                raise InstallError("Codex config.toml changed during staging; retry the upgrade.")
             self._stop_existing(existing)
             if self.runtime_root.exists():
                 os.replace(self.runtime_root, backup)
                 moved_existing = True
             os.replace(staging, self.runtime_root)
             moved_staging = True
-            updated_config = replace_managed_config(config_before, block)
+            if self._config_content() != config_before:
+                raise InstallError("Codex config.toml changed during upgrade; retry the upgrade.")
             atomic_write_bytes(self.config_path, updated_config.encode("utf-8"), 0o600)
             if backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
@@ -452,10 +552,7 @@ class Installer:
                 shutil.rmtree(failed, ignore_errors=True)
             elif moved_existing and backup.exists() and not self.runtime_root.exists():
                 os.replace(backup, self.runtime_root)
-            if config_existed:
-                atomic_write_bytes(self.config_path, config_before.encode("utf-8"), 0o600)
-            else:
-                self.config_path.unlink(missing_ok=True)
+            # 配置只在最后一步原子替换。失败时不要把旧快照写回并覆盖并发编辑。
             raise
         finally:
             if staging.exists():
@@ -470,7 +567,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--python")
     parser.add_argument("--codex-home")
-    parser.add_argument("--skip-dependency-install", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--skip-dependency-install", action="store_true")
+    mode.add_argument(
+        "--sync-configs", nargs="+", type=pathlib.Path, metavar="CODEX_HOME",
+        help="Only update existing secondary configs sharing this primary installation.",
+    )
     return parser
 
 
@@ -484,19 +586,24 @@ def main(argv: list[str] | None = None) -> int:
             or pathlib.Path.home() / ".codex"
         )
         repo_root = pathlib.Path(__file__).resolve().parents[2]
-        runtime = Installer(
+        installer = Installer(
             repo_root=repo_root,
             codex_home=codex_home,
             python=python,
             skip_dependency_install=args.skip_dependency_install,
-        ).install()
+        )
+        if args.sync_configs:
+            updated = installer.sync_configs(args.sync_configs)
+            print(f"Updated {len(updated)} shared database MCP configuration(s).")
+            return 0
+        runtime = installer.install()
         print(f"Installed database-schema-bootstrap v2 runtime: {runtime}")
         if args.skip_dependency_install:
             print(
                 "Dependency installation was skipped; runtime is incomplete and hooks/adapters are disabled."
             )
         return 0
-    except InstallError as exc:
+    except (InstallError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
